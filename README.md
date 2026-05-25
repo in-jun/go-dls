@@ -28,6 +28,7 @@ docker run -d \
 Download the client token and place it in the guest VM:
 
 ```bash
+mkdir -p /etc/nvidia/ClientConfigToken
 curl -sk https://your-server-ip/-/client-token -o /etc/nvidia/ClientConfigToken/client_configuration_token.tok
 systemctl restart nvidia-gridd
 ```
