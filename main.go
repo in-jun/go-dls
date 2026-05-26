@@ -18,6 +18,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -130,9 +131,17 @@ func generateSelfSigned(privPath, pubPath string) error {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "DLS"},
+		Subject:      pkix.Name{CommonName: cfg.DLSURL},
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(cfg.DLSURL); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip, net.IPv4(127, 0, 0, 1)}
+		tmpl.DNSNames = []string{"localhost"}
+	} else {
+		tmpl.DNSNames = []string{cfg.DLSURL, "localhost"}
 	}
 	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &privKey.PublicKey, privKey)
 	if err != nil {
@@ -388,6 +397,19 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+func writeSignedJSON(w http.ResponseWriter, status int, v any) {
+	body, _ := json.Marshal(v)
+	body = append(body, '\n')
+	h := sha256.Sum256(body)
+	sig, err := rsa.SignPKCS1v15(rand.Reader, km.PrivateKey, crypto.SHA256, h[:])
+	if err == nil {
+		w.Header().Set("x-nls-signature", fmt.Sprintf("b'%s'", fmt.Sprintf("%x", sig)))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(body)
+}
+
 func readJSON(r *http.Request, v any) error {
 	return json.NewDecoder(r.Body).Decode(v)
 }
@@ -534,6 +556,48 @@ func handleToken(w http.ResponseWriter, r *http.Request) {
 
 // ── leasing handlers ──────────────────────────────────────────────────────────
 
+func handleConfigToken(w http.ResponseWriter, _ *http.Request) {
+	now := time.Now().UTC()
+	certPEM := km.pubKeyPEM()
+	token, err := km.signJWT(map[string]any{
+		"iat":              now.Unix(),
+		"nbf":              now.Unix(),
+		"exp":              now.Add(15 * time.Minute).Unix(),
+		"protocol_version": "2.0",
+		"d_name":           "DLS",
+		"service_instance_ref": km.instanceRef(),
+		"service_instance_public_key_configuration": map[string]any{
+			"service_instance_public_key_me":  km.pubKeyME(),
+			"service_instance_public_key_pem": certPEM,
+			"key_retention_mode":              "LATEST_ONLY",
+		},
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "sign failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"certificateConfiguration": map[string]any{
+			"caChain":    []string{certPEM},
+			"publicCert": certPEM,
+			"publicKey":  km.pubKeyME(),
+		},
+		"configToken": token,
+	})
+}
+
+func handleLeasorReleaseAll(w http.ResponseWriter, r *http.Request) {
+	originRef := originRefFrom(r)
+	refs, _ := db.leasesByOrigin(originRef)
+	db.Exec(`DELETE FROM leases WHERE origin_ref=?`, originRef)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"released_lease_list":  refs,
+		"release_failure_list": nil,
+		"prompts":              nil,
+		"sync_timestamp":       utcNow(),
+	})
+}
+
 func handleLeasorCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ScopeRefList []string `json:"scope_ref_list"`
@@ -571,7 +635,7 @@ func handleLeasorCreate(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeSignedJSON(w, http.StatusOK, map[string]any{
 		"lease_result_list": results,
 		"result_code":       "SUCCESS",
 		"sync_timestamp":    utcNow(),
@@ -604,7 +668,7 @@ func handleLeaseRenew(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	exp := now.AddDate(0, 0, cfg.LeaseExpireDays)
 	db.renewLease(leaseRef, exp, now)
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeSignedJSON(w, http.StatusOK, map[string]any{
 		"lease_ref":                 leaseRef,
 		"expires":                   exp.Format(time.RFC3339),
 		"recommended_lease_renewal": cfg.LeaseRenewalPeriod,
@@ -661,16 +725,24 @@ func handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "up"})
 }
 
+// svcPort must be a struct (not map) so json.Marshal preserves field order.
+// nvidia-gridd parses svc_port_map by index, not by key name.
+type svcPort struct {
+	Service string `json:"service"`
+	Port    int    `json:"port"`
+}
+
 func handleClientToken(w http.ResponseWriter, _ *http.Request) {
 	now := time.Now().UTC()
+	portNum, _ := strconv.Atoi(cfg.DLSPort)
 	token, err := km.signJWT(map[string]any{
-		"jti":         newUUID(),
-		"iss":         "NLS Service Instance",
-		"aud":         "NLS Licensed Client",
-		"iat":         now.Unix(),
-		"nbf":         now.Unix(),
-		"exp":         now.AddDate(12, 0, 0).Unix(),
-		"update_mode": "ABSOLUTE",
+		"jti":                        newUUID(),
+		"iss":                        "NLS Service Instance",
+		"aud":                        "NLS Licensed Client",
+		"iat":                        now.Unix(),
+		"nbf":                        now.Unix(),
+		"exp":                        now.AddDate(12, 0, 0).Unix(),
+		"update_mode":                "ABSOLUTE",
 		"scope_ref_list":             []string{allotmentRef},
 		"fulfillment_class_ref_list": []string{},
 		"service_instance_configuration": map[string]any{
@@ -678,9 +750,9 @@ func handleClientToken(w http.ResponseWriter, _ *http.Request) {
 			"svc_port_set_list": []map[string]any{{
 				"idx":    0,
 				"d_name": "DLS",
-				"svc_port_map": []map[string]any{
-					{"service": "auth", "port": cfg.DLSPort},
-					{"service": "lease", "port": cfg.DLSPort},
+				"svc_port_map": []svcPort{
+					{Service: "auth", Port: portNum},
+					{Service: "lease", Port: portNum},
 				},
 			}},
 			"node_url_list": []map[string]any{{
@@ -893,12 +965,15 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /auth/v1/origin", handleOrigin)
+	mux.HandleFunc("POST /auth/v1/origin/update", handleOrigin)
 	mux.HandleFunc("POST /auth/v1/code", handleCode)
 	mux.HandleFunc("POST /auth/v1/token", handleToken)
 
+	mux.HandleFunc("POST /leasing/v1/config-token", handleConfigToken)
 	mux.HandleFunc("POST /leasing/v1/lessor", withJWT(handleLeasorCreate))
 	mux.HandleFunc("POST /leasing/v1/lessor/shutdown", handleLeasorShutdown)
 	mux.HandleFunc("GET /leasing/v1/lessor/leases", withJWT(handleLeasorLeases))
+	mux.HandleFunc("DELETE /leasing/v1/lessor/leases", withJWT(handleLeasorReleaseAll))
 	mux.HandleFunc("PUT /leasing/v1/lease/{lease_ref}", withJWT(handleLeaseRenew))
 	mux.HandleFunc("DELETE /leasing/v1/lease/{lease_ref}", withJWT(handleLeaseDelete))
 
